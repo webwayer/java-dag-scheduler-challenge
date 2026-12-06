@@ -18,9 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -544,6 +546,33 @@ class DagJobSchedulerTest {
             assertFalse(first.isAlive());
             assertFalse(second.isAlive());
             assertTrue(jobDoneWhenSecondReturned.get(), "second close() returned before the job ended");
+        }
+
+        @Test
+        void closeFromAJobIsRejectedInsteadOfDeadlocking() throws Exception {
+            DagJobScheduler scheduler = scheduler(1);
+            Map<String, JobResult> results = await(scheduler.execute(List.of(
+                    job("closer", ctx -> { scheduler.close(); return "closed"; }))));
+
+            JobResult closer = results.get("closer");
+            assertEquals(FAILED, closer.status());
+            assertInstanceOf(IllegalStateException.class, closer.error());
+            // The rejected call changed nothing: the scheduler still accepts and runs graphs.
+            assertEquals(SUCCEEDED, statusOf(await(scheduler.execute(List.of(job("after")))), "after"));
+        }
+
+        @Test
+        void closeFromACompletionCallbackOnAPoolThreadIsRejected() throws Exception {
+            DagJobScheduler scheduler = scheduler(1);
+            CountDownLatch release = new CountDownLatch(1);
+            Execution execution = scheduler.execute(List.of(job("a", ctx -> { await(release); return null; })));
+            // Registered before the job ends, so the callback runs on the pool thread that ends it.
+            CompletableFuture<Void> closing = execution.completion().thenRun(scheduler::close);
+            release.countDown();
+
+            ExecutionException e = assertThrows(ExecutionException.class,
+                    () -> closing.get(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, e.getCause());
         }
     }
 }

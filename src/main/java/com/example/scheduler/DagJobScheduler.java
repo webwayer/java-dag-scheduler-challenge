@@ -5,6 +5,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -16,13 +17,20 @@ public final class DagJobScheduler implements JobScheduler {
     private final Object lock = new Object();
     private final ExecutorService pool;
     private final Set<DagExecution> unfinished = ConcurrentHashMap.newKeySet();
+    /** Threads of our pool, so close() can tell when it is called from a job. */
+    private final Set<Thread> poolThreads = ConcurrentHashMap.newKeySet();
     private boolean closed; // guarded by lock
 
     public DagJobScheduler(int parallelism) {
         if (parallelism < 1) {
             throw new IllegalArgumentException("parallelism must be at least 1, was " + parallelism);
         }
-        pool = Executors.newFixedThreadPool(parallelism);
+        ThreadFactory defaults = Executors.defaultThreadFactory();
+        pool = Executors.newFixedThreadPool(parallelism, task -> {
+            Thread thread = defaults.newThread(task);
+            poolThreads.add(thread);
+            return thread;
+        });
     }
 
     /**
@@ -50,9 +58,16 @@ public final class DagJobScheduler implements JobScheduler {
      * returned. A job that ignores both isCancelled() and interrupts delays close() until it ends.
      * Only the first call cancels and shuts down, but every call waits, so no caller returns
      * while jobs are still running.
+     *
+     * @throws IllegalStateException if called from one of this scheduler's pool threads (from a
+     *         job, or from a completion callback that runs there). Waiting there would wait for
+     *         the very thread that is waiting, forever. The scheduler is left unchanged.
      */
     @Override
     public void close() {
+        if (poolThreads.contains(Thread.currentThread())) {
+            throw new IllegalStateException("close() cannot be called from a job of this scheduler");
+        }
         boolean firstCall;
         synchronized (lock) {
             firstCall = !closed;
