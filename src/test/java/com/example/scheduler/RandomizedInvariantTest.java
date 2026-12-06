@@ -115,7 +115,7 @@ class RandomizedInvariantTest {
                 String id = job.id();
                 JobResult result = results.get(id);
                 assertNotNull(result, id);
-                assertTrue(result.status().isTerminal(), id);
+                assertTrue(result.status() != JobStatus.PENDING && result.status() != JobStatus.RUNNING, id);
                 assertEquals(result.status(), execution.status(id), id);
 
                 boolean allDepsSucceeded = deps.get(id).stream()

@@ -1,349 +1,269 @@
 package com.example.scheduler;
 
+import static com.example.scheduler.JobStatus.CANCELLED;
+import static com.example.scheduler.JobStatus.FAILED;
+import static com.example.scheduler.JobStatus.PENDING;
+import static com.example.scheduler.JobStatus.RUNNING;
+import static com.example.scheduler.JobStatus.SKIPPED;
+import static com.example.scheduler.JobStatus.SUCCEEDED;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
 
 /**
- * One run of a job graph.
+ * One run of a job graph (one call to {@link JobScheduler#execute}).
  *
- * <p><b>Concurrency model.</b> All mutable per-job state is guarded by a single {@link #lock}.
- * {@link Job#run} itself always executes <em>outside</em> the lock, and so does completing the
- * {@link #completion} future (its callbacks run on the completing thread) and submitting work to
- * the executor. A job is handed to the executor only once all of its dependencies have succeeded,
- * so pool threads never block waiting for other jobs.
- *
- * <p><b>Status transitions.</b>
- * <pre>
- *   PENDING -> RUNNING -> SUCCEEDED | FAILED | CANCELLED
- *   PENDING -> CANCELLED   (cancel() before the job started)
- *   PENDING -> SKIPPED     (some transitive dependency did not succeed)
- * </pre>
- * A dependent can only be PENDING while any of its dependencies is unfinished, because RUNNING
- * requires all dependencies to be SUCCEEDED, which is final.
+ * <p>Three rules keep it simple:
+ * <ol>
+ *   <li>A job is given to the thread pool only when all its dependencies have SUCCEEDED,
+ *       so pool threads never wait for other jobs.</li>
+ *   <li>Job state is read and changed only while holding {@link #lock}.</li>
+ *   <li>Job code ({@code run}) and completion callbacks never run while holding the lock.</li>
+ * </ol>
  */
 final class DagExecution implements Execution {
 
     private final Object lock = new Object();
-    private final Executor executor;
-    /** Input order; the map and node wiring are immutable after construction. */
-    private final Map<String, Node> nodes;
+    private final Executor pool;
+    /** Filled in the constructor, only read afterwards. Keeps input order. */
+    private final Map<String, Node> nodes = new LinkedHashMap<>();
     private final CompletableFuture<Map<String, JobResult>> completion = new CompletableFuture<>();
+    private int finishedCount; // guarded by lock: jobs that are in a final status
 
-    // Guarded by lock.
-    private int finishedCount;
-    private boolean completionFired;
-
-    DagExecution(JobGraph graph, Executor executor) {
-        this.executor = executor;
-        Map<String, Node> byId = new LinkedHashMap<>();
-        for (String id : graph.ids()) {
-            byId.put(id, new Node(id, graph.job(id), graph.dependenciesOf(id)));
+    /** Expects jobs that {@link GraphValidator} has already accepted. */
+    DagExecution(Collection<Job> jobs, Executor pool) {
+        this.pool = pool;
+        for (Job job : jobs) {
+            nodes.put(job.id(), new Node(job));
         }
-        for (Node node : byId.values()) {
-            for (String dependent : graph.dependentsOf(node.id)) {
-                node.dependents.add(byId.get(dependent));
+        for (Node node : nodes.values()) {
+            for (String depId : node.dependsOn) {
+                nodes.get(depId).dependents.add(node);
             }
         }
-        this.nodes = Collections.unmodifiableMap(byId);
     }
 
-    /** Submits all jobs without dependencies. Separate from the constructor so {@code this} doesn't escape early. */
+    /** Sends the jobs without dependencies to the pool. Not done in the constructor on purpose. */
     void start() {
-        List<Node> roots = new ArrayList<>();
-        Map<String, JobResult> result;
         synchronized (lock) {
             for (Node node : nodes.values()) {
-                if (node.remainingDependencies == 0 && node.status == JobStatus.PENDING) {
-                    roots.add(node);
+                if (node.dependsOn.isEmpty() && node.status == PENDING) {
+                    submit(node);
                 }
             }
-            result = resultsIfDoneLocked(); // empty graph, or everything was cancelled before start
         }
-        submitAll(roots);
-        fire(result);
+        completeIfDone(); // an empty graph is done right away
     }
 
-    /** The internal future; the scheduler uses it for bookkeeping. Never handed to users. */
-    CompletableFuture<Map<String, JobResult>> internalCompletion() {
-        return completion;
-    }
-
-    /**
-     * Returns a new dependent copy on each call, so callers cannot complete or cancel the internal
-     * future (and so cannot corrupt the execution or what other callers observe).
-     */
     @Override
     public CompletableFuture<Map<String, JobResult>> completion() {
+        // A copy, so a caller cannot complete or cancel our own future.
         return completion.copy();
     }
 
     @Override
     public JobStatus status(String jobId) {
-        Node node = requireNode(jobId);
+        Node node = getNode(jobId);
         synchronized (lock) {
             return node.status;
         }
     }
 
     /**
-     * Cancels one job.
-     * <ul>
-     *   <li>PENDING: becomes CANCELLED immediately; its transitive dependents become SKIPPED.</li>
-     *   <li>RUNNING: {@link JobContext#isCancelled()} turns true and the worker thread is
-     *       interrupted. The job stays RUNNING until {@code run} returns, then becomes CANCELLED
-     *       whatever it returned or threw.</li>
-     *   <li>Already finished, or cancellation already requested: no effect.</li>
-     * </ul>
+     * PENDING job: becomes CANCELLED now, jobs below it become SKIPPED.
+     * RUNNING job: isCancelled() turns true and its thread is interrupted; it becomes
+     * CANCELLED when run() returns. Finished job: nothing happens.
      *
-     * @return true if this call cancelled the job or requested its cancellation
-     * @throws IllegalArgumentException if the id is not part of this execution
+     * @return true if this call cancelled the job (or asked it to stop)
      */
     @Override
     public boolean cancel(String jobId) {
-        Node node = requireNode(jobId);
-        Map<String, JobResult> result;
+        Node node = getNode(jobId);
+        boolean cancelled = false;
         synchronized (lock) {
-            switch (node.status) {
-                case PENDING -> {
-                    finishLocked(node, JobStatus.CANCELLED, null, null, new ArrayList<>());
-                    result = resultsIfDoneLocked();
-                }
-                case RUNNING -> {
-                    return requestCancelLocked(node);
-                }
-                default -> {
-                    return false;
-                }
+            if (node.status == PENDING) {
+                finish(node, CANCELLED, null, null);
+                cancelled = true;
+            } else if (node.status == RUNNING) {
+                cancelled = askToStop(node);
             }
         }
-        fire(result);
-        return true;
+        completeIfDone();
+        return cancelled;
     }
 
-    /** Every job that has not finished yet ends up CANCELLED (none become SKIPPED). */
+    /** Every job that has not finished yet ends up CANCELLED. */
     @Override
     public void cancelAll() {
-        Map<String, JobResult> result;
         synchronized (lock) {
-            // Two passes, so the outcome doesn't depend on iteration order: first cancel every
-            // PENDING job directly (no SKIPPED propagation needed - all of them are cancelled)...
             for (Node node : nodes.values()) {
-                if (node.status == JobStatus.PENDING) {
-                    node.status = JobStatus.CANCELLED;
+                if (node.status == PENDING) {
+                    node.status = CANCELLED; // directly, without SKIPPED: every job is cancelled
                     finishedCount++;
+                } else if (node.status == RUNNING) {
+                    askToStop(node);
                 }
             }
-            // ...then ask running jobs to stop. They finish as CANCELLED when run() returns.
-            for (Node node : nodes.values()) {
-                if (node.status == JobStatus.RUNNING) {
-                    requestCancelLocked(node);
-                }
-            }
-            result = resultsIfDoneLocked();
         }
-        fire(result);
+        completeIfDone();
     }
 
-    // ---------------------------------------------------------------- worker side
-
+    /** Runs in a pool thread. */
     private void runJob(Node node) {
-        JobContext ctx;
         synchronized (lock) {
-            if (node.status != JobStatus.PENDING) {
-                return; // cancelled while waiting in the executor queue
+            if (node.status != PENDING) {
+                return; // cancelled while waiting in the pool's queue
             }
-            node.status = JobStatus.RUNNING;
+            node.status = RUNNING;
             node.runner = Thread.currentThread();
-            Map<String, Object> dependencyResults = new HashMap<>(); // HashMap: null results are allowed
-            for (String dep : node.dependencies) {
-                dependencyResults.put(dep, nodes.get(dep).value);
-            }
-            ctx = new Context(node, dependencyResults);
         }
 
         Object value = null;
         Throwable error = null;
         try {
-            value = node.job.run(ctx);
-        } catch (Throwable t) { // also Errors: otherwise the job would stay RUNNING forever
+            value = node.job.run(node); // the node is also this job's JobContext
+        } catch (Throwable t) {         // Errors too, otherwise the job would stay RUNNING forever
             error = t;
         }
 
-        List<Node> ready = new ArrayList<>();
-        Map<String, JobResult> result;
         synchronized (lock) {
-            node.runner = null; // from here on cancel() will not interrupt this thread
+            node.runner = null; // from now on cancel() will not interrupt this thread
             if (node.cancelRequested) {
-                finishLocked(node, JobStatus.CANCELLED, null, null, ready);
+                finish(node, CANCELLED, null, null);
             } else if (error != null) {
-                finishLocked(node, JobStatus.FAILED, null, error, ready);
+                finish(node, FAILED, null, error);
             } else {
-                finishLocked(node, JobStatus.SUCCEEDED, value, null, ready);
+                finish(node, SUCCEEDED, value, null);
             }
-            result = resultsIfDoneLocked();
         }
-        // cancel() may have interrupted us after run() returned but before we took the lock.
-        // Clear the flag so it cannot leak into the next job executed on this pool thread.
+        // cancel() may have interrupted us after run() returned. Clear the flag,
+        // so it does not hit the next job that runs on this pool thread.
         Thread.interrupted();
-
-        submitAll(ready);
-        fire(result);
+        completeIfDone();
     }
 
-    private void submitAll(List<Node> ready) {
-        for (Node node : ready) {
-            try {
-                executor.execute(() -> runJob(node));
-            } catch (RejectedExecutionException e) {
-                // Scheduler is shutting down. close() cancels executions first, so this is only a safety net.
-                Map<String, JobResult> result;
-                synchronized (lock) {
-                    if (node.status != JobStatus.PENDING) {
-                        continue;
-                    }
-                    finishLocked(node, JobStatus.CANCELLED, null, null, new ArrayList<>());
-                    result = resultsIfDoneLocked();
-                }
-                fire(result);
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------- state transitions (lock held)
-
-    /**
-     * Records a terminal status. On success, collects dependents that became ready into
-     * {@code readyOut} (to be submitted after the lock is released); otherwise skips all transitive
-     * PENDING dependents.
-     */
-    private void finishLocked(Node node, JobStatus status, Object value, Throwable error, List<Node> readyOut) {
+    /** Call with the lock held. Records a final status and updates the jobs below. */
+    private void finish(Node node, JobStatus status, Object value, Throwable error) {
         node.status = status;
         node.value = value;
         node.error = error;
         finishedCount++;
 
-        if (status == JobStatus.SUCCEEDED) {
-            for (Node dependent : node.dependents) {
-                dependent.remainingDependencies--;
-                if (dependent.remainingDependencies == 0 && dependent.status == JobStatus.PENDING) {
-                    readyOut.add(dependent);
+        if (status == SUCCEEDED) {
+            for (Node child : node.dependents) {
+                child.remainingDeps--;
+                if (child.remainingDeps == 0 && child.status == PENDING) {
+                    submit(child);
                 }
             }
         } else {
-            skipDependentsLocked(node);
+            skipEverythingBelow(node);
         }
     }
 
-    /** Iterative BFS, so long chains cannot overflow the stack. */
-    private void skipDependentsLocked(Node failed) {
-        Deque<Node> queue = new ArrayDeque<>(failed.dependents);
-        while (!queue.isEmpty()) {
-            Node node = queue.poll();
-            if (node.status == JobStatus.PENDING) { // already-SKIPPED nodes were expanded before
-                node.status = JobStatus.SKIPPED;
+    /** Call with the lock held. A loop, not recursion, so long chains cannot overflow the stack. */
+    private void skipEverythingBelow(Node node) {
+        Deque<Node> toVisit = new ArrayDeque<>(node.dependents);
+        while (!toVisit.isEmpty()) {
+            Node child = toVisit.poll();
+            if (child.status == PENDING) { // skip each job once; never touch CANCELLED ones
+                child.status = SKIPPED;
                 finishedCount++;
-                queue.addAll(node.dependents);
+                toVisit.addAll(child.dependents);
             }
         }
     }
 
-    private boolean requestCancelLocked(Node node) {
+    /** Call with the lock held, for a RUNNING job. */
+    private boolean askToStop(Node node) {
         if (node.cancelRequested) {
-            return false;
+            return false; // already asked
         }
-        node.cancelRequested = true;
-        // Under the lock, and runner != null, so the thread is still inside this job's run().
-        node.runner.interrupt();
+        node.cancelRequested = true; // isCancelled() now returns true
+        node.runner.interrupt();     // wakes the job up if it sleeps or waits
         return true;
     }
 
-    /** Builds the final result map exactly once, when every job is terminal; otherwise null. */
-    private Map<String, JobResult> resultsIfDoneLocked() {
-        if (completionFired || finishedCount < nodes.size()) {
-            return null;
-        }
-        completionFired = true;
+    /**
+     * Call with the lock held. Only puts the task in the pool's queue (unbounded), so it never
+     * blocks. The pool is never shut down while a job can still become ready: close() first
+     * cancels every job.
+     */
+    private void submit(Node node) {
+        pool.execute(() -> runJob(node));
+    }
+
+    /** Completes the future once every job is in a final status. */
+    private void completeIfDone() {
         Map<String, JobResult> results = new LinkedHashMap<>();
-        for (Node node : nodes.values()) {
-            results.put(node.id, new JobResult(node.id, node.status, node.value, node.error));
+        synchronized (lock) {
+            if (finishedCount < nodes.size()) {
+                return;
+            }
+            for (Node node : nodes.values()) {
+                results.put(node.id, new JobResult(node.id, node.status, node.value, node.error));
+            }
         }
-        return Collections.unmodifiableMap(results);
+        // Outside the lock, because callbacks attached to the future run on this thread.
+        // complete() only works the first time; later calls do nothing.
+        completion.complete(Collections.unmodifiableMap(results));
     }
 
-    /** Completes the future outside the lock: dependent stages run synchronously on this thread. */
-    private void fire(Map<String, JobResult> result) {
-        if (result != null) {
-            completion.complete(result);
-        }
-    }
-
-    private Node requireNode(String jobId) {
+    private Node getNode(String jobId) {
         Node node = nodes.get(jobId);
         if (node == null) {
-            throw new IllegalArgumentException("Unknown job id '" + jobId + "'");
+            throw new IllegalArgumentException("unknown job id: " + jobId);
         }
         return node;
     }
 
-    // ---------------------------------------------------------------- types
-
-    private static final class Node {
-        final String id;
+    /** State of one job. It is also the JobContext handed to Job.run(). */
+    private class Node implements JobContext {
         final Job job;
-        final Set<String> dependencies;
-        final List<Node> dependents = new ArrayList<>();
+        final String id;
+        final Set<String> dependsOn;
+        final List<Node> dependents = new ArrayList<>(); // jobs that depend on this one
 
-        // Guarded by lock.
-        int remainingDependencies;
-        JobStatus status = JobStatus.PENDING;
-        Object value;
-        Throwable error;
-        /** Worker thread while run() executes, otherwise null. */
-        Thread runner;
+        // Guarded by lock:
+        int remainingDeps;          // dependencies that have not succeeded yet
+        JobStatus status = PENDING;
+        Object value;               // result, if SUCCEEDED
+        Throwable error;            // exception, if FAILED
+        Thread runner;              // the thread inside run(), otherwise null
 
-        /** Written under lock; volatile because the job reads it without the lock via isCancelled(). */
+        // Written under the lock, but the job reads it without the lock, hence volatile.
         volatile boolean cancelRequested;
 
-        Node(String id, Job job, Set<String> dependencies) {
-            this.id = id;
+        Node(Job job) {
             this.job = job;
-            this.dependencies = dependencies;
-            this.remainingDependencies = dependencies.size();
-        }
-    }
-
-    /** Immutable view handed to a job; dependency results are captured when the job starts. */
-    private static final class Context implements JobContext {
-        private final Node node;
-        private final Map<String, Object> dependencyResults;
-
-        Context(Node node, Map<String, Object> dependencyResults) {
-            this.node = node;
-            this.dependencyResults = dependencyResults;
+            this.id = job.id();
+            this.dependsOn = new HashSet<>(job.dependsOn());
+            this.remainingDeps = dependsOn.size();
         }
 
         @Override
         public Object resultOf(String jobId) {
-            if (!node.dependencies.contains(jobId)) {
-                throw new IllegalArgumentException(
-                        "'" + jobId + "' is not a direct dependency of job '" + node.id + "'");
+            if (!dependsOn.contains(jobId)) {
+                throw new IllegalArgumentException(jobId + " is not a direct dependency of " + id);
             }
-            return dependencyResults.get(jobId);
+            synchronized (lock) {
+                return nodes.get(jobId).value;
+            }
         }
 
         @Override
         public boolean isCancelled() {
-            return node.cancelRequested;
+            return cancelRequested;
         }
     }
 }
