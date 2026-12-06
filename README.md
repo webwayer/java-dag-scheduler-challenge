@@ -16,8 +16,8 @@ try (JobScheduler scheduler = new DagJobScheduler(2)) {
 }
 ```
 
-A runnable example covers the task's graph, a failing job, cancelling a running job, and an
-invalid graph. Run `Demo.main()` from the IDE, or:
+A minimal runnable example (two independent jobs and one that merges their results) is in
+`Demo`. Run `Demo.main()` from the IDE, or:
 
 ```bash
 mvn -q compile && java -cp target/classes com.example.scheduler.demo.Demo
