@@ -16,6 +16,13 @@ try (JobScheduler scheduler = new DagJobScheduler(2)) {
 }
 ```
 
+A runnable example covers the task's graph, a failing job, cancelling a running job, and an
+invalid graph. Run `Demo.main()` from the IDE, or:
+
+```bash
+mvn -q compile && java -cp target/classes com.example.scheduler.demo.Demo
+```
+
 Code lives in `src/main/java/com/example/scheduler`:
 
 - `DagJobScheduler`: entry point; owns the shared pool.
