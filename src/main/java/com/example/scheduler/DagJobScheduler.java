@@ -48,19 +48,24 @@ public final class DagJobScheduler implements JobScheduler {
     /**
      * Rejects new executions, cancels all unfinished jobs and waits until running jobs have
      * returned. A job that ignores both isCancelled() and interrupts delays close() until it ends.
+     * Only the first call cancels and shuts down, but every call waits, so no caller returns
+     * while jobs are still running.
      */
     @Override
     public void close() {
+        boolean firstCall;
         synchronized (lock) {
-            if (closed) {
-                return;
-            }
+            firstCall = !closed;
             closed = true;
         }
-        for (DagExecution execution : unfinished) {
-            execution.cancelAll();
+        if (firstCall) {
+            for (DagExecution execution : unfinished) {
+                execution.cancelAll();
+            }
+            pool.shutdown();
         }
-        pool.shutdown();
+        // A later call may get here before the first call has shut the pool down. That is fine:
+        // awaitTermination() simply keeps waiting until the pool is shut down and empty.
         try {
             pool.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS); // no time limit
         } catch (InterruptedException e) {

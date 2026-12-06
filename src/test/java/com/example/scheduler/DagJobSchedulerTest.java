@@ -496,5 +496,54 @@ class DagJobSchedulerTest {
             }
             assertEquals(SUCCEEDED, statusOf(results, "b"));
         }
+
+        @Test
+        void secondConcurrentCloseAlsoWaitsForRunningJobs() throws Exception {
+            DagJobScheduler scheduler = new DagJobScheduler(1);
+            CountDownLatch started = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean jobDone = new AtomicBoolean();
+            scheduler.execute(List.of(job("stubborn", ctx -> {
+                started.countDown();
+                while (true) { // ignores both isCancelled() and interrupts
+                    try {
+                        release.await();
+                        break;
+                    } catch (InterruptedException ignored) {
+                        // keep waiting
+                    }
+                }
+                jobDone.set(true);
+                return null;
+            })));
+            await(started);
+
+            Thread first = new Thread(scheduler::close);
+            first.start();
+            while (true) { // wait until the first close() has marked the scheduler closed
+                try {
+                    scheduler.execute(List.of());
+                    Thread.sleep(1);
+                } catch (IllegalStateException closed) {
+                    break;
+                }
+            }
+
+            AtomicBoolean jobDoneWhenSecondReturned = new AtomicBoolean();
+            Thread second = new Thread(() -> {
+                scheduler.close();
+                jobDoneWhenSecondReturned.set(jobDone.get());
+            });
+            second.start();
+            second.join(200);
+            assertTrue(second.isAlive(), "second close() must not return while the job runs");
+
+            release.countDown();
+            first.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+            second.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+            assertFalse(first.isAlive());
+            assertFalse(second.isAlive());
+            assertTrue(jobDoneWhenSecondReturned.get(), "second close() returned before the job ended");
+        }
     }
 }
