@@ -19,7 +19,7 @@ try (JobScheduler scheduler = new DagJobScheduler(2)) {
 Code lives in `src/main/java/com/example/scheduler`:
 
 - `DagJobScheduler`: entry point; owns the shared pool.
-- `DagExecution`: per-execution state machine (readiness, skip propagation, cancellation).
-- `JobGraph`: validation (duplicates, unknown deps, cycles).
+- `DagExecution`: one run of a graph (readiness counters, SKIPPED propagation, cancellation).
+- `GraphValidator`: input checks (nulls, duplicates, unknown deps, cycles).
 
 Design decisions, ambiguity resolutions and future work are in [DESIGN.md](DESIGN.md).
