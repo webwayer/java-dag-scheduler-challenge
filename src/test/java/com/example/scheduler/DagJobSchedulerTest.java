@@ -513,6 +513,7 @@ class DagJobSchedulerTest {
         }
 
         @Test
+        @SuppressWarnings("try") // the explicit close() inside try-with-resources is the point: a second close() is safe
         void closeIsIdempotentAndWorksWithTryWithResources() throws Exception {
             Map<String, JobResult> results;
             try (DagJobScheduler scheduler = new DagJobScheduler(2)) {
