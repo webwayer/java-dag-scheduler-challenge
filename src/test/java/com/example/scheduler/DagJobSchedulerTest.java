@@ -17,12 +17,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,9 +33,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * No test depends on timing: ordering comes from latches, barriers and thread states, never from
- * sleeps. The timeouts below only turn a deadlock into a failure instead of a hung build; on a
- * correct scheduler they are never reached, so they are generous.
+ * No test depends on timing: ordering comes from latches and thread states, never from sleeps.
+ * The timeouts below only turn a deadlock into a failure instead of a hung build; on a correct
+ * scheduler they are never reached, so they are generous.
  */
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 class DagJobSchedulerTest {
@@ -50,7 +50,10 @@ class DagJobSchedulerTest {
         return scheduler;
     }
 
+    // The class-level @Timeout does not cover lifecycle methods. If cancelling were broken, close()
+    // would wait forever for a job; this timeout interrupts it, and close() then calls shutdownNow().
     @AfterEach
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void closeSchedulers() {
         schedulers.forEach(DagJobScheduler::close);
     }
@@ -65,10 +68,37 @@ class DagJobSchedulerTest {
         }
     }
 
-    /** Job body that blocks until cancel() interrupts it. */
-    private static Object blockUntilInterrupted() throws InterruptedException {
-        new CountDownLatch(1).await();
-        throw new AssertionError("unreachable: nobody releases this latch");
+    /** Job id -> status, so a test can check every job in one assertEquals. */
+    private static Map<String, JobStatus> statuses(Map<String, JobResult> results) {
+        Map<String, JobStatus> statuses = new LinkedHashMap<>();
+        results.forEach((id, result) -> statuses.put(id, result.status()));
+        return statuses;
+    }
+
+    /**
+     * Body of one job that reports that it started, then waits until the test calls release().
+     * Never released, it waits until cancel() interrupts it.
+     */
+    private static final class Hold implements TestJob.Body {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        @Override
+        public Object run(JobContext ctx) throws InterruptedException {
+            started.countDown();
+            // No time limit on purpose: if cancel() did not interrupt the job, a limit would end it
+            // anyway and hide the bug. The class-level @Timeout fails such a test instead.
+            released.await();
+            return null;
+        }
+
+        void awaitStarted() throws InterruptedException {
+            await(started);
+        }
+
+        void release() {
+            released.countDown();
+        }
     }
 
     /** Spins until the thread is parked (waiting) or has ended, and returns which. */
@@ -81,10 +111,6 @@ class DagJobSchedulerTest {
             }
             Thread.onSpinWait();
         }
-    }
-
-    private static JobStatus statusOf(Map<String, JobResult> results, String id) {
-        return results.get(id).status();
     }
 
     // ------------------------------------------------------------------ basics
@@ -107,8 +133,8 @@ class DagJobSchedulerTest {
 
             Map<String, JobResult> results = await(execution);
 
-            assertEquals(5, results.size());
-            results.values().forEach(r -> assertEquals(SUCCEEDED, r.status(), r.jobId()));
+            assertEquals(Map.of("fetch-a", SUCCEEDED, "fetch-b", SUCCEEDED, "merge", SUCCEEDED,
+                    "publish", SUCCEEDED, "lint", SUCCEEDED), statuses(results));
             assertEquals("A+B", results.get("merge").value());
             assertEquals("published A+B", results.get("publish").value());
             assertTrue(finished.indexOf("merge") > finished.indexOf("fetch-a"));
@@ -128,14 +154,10 @@ class DagJobSchedulerTest {
 
             Map<String, JobResult> results = await(execution);
 
-            assertEquals(5, results.size());
-            assertEquals(SUCCEEDED, statusOf(results, "fetch-a"));
-            assertEquals(SUCCEEDED, statusOf(results, "lint"));
-            assertEquals(FAILED, statusOf(results, "fetch-b"));
+            assertEquals(Map.of("fetch-a", SUCCEEDED, "fetch-b", FAILED, "merge", SKIPPED,
+                    "publish", SKIPPED, "lint", SUCCEEDED), statuses(results));
             assertSame(boom, results.get("fetch-b").error());
             assertNull(results.get("fetch-b").value());
-            assertEquals(SKIPPED, statusOf(results, "merge"));
-            assertEquals(SKIPPED, statusOf(results, "publish"));
         }
 
         @Test
@@ -152,13 +174,8 @@ class DagJobSchedulerTest {
                     job("d", "b", "c"),
                     job("e", "c")));
 
-            Map<String, JobResult> results = await(execution);
-
-            assertEquals(SUCCEEDED, statusOf(results, "a"));
-            assertEquals(FAILED, statusOf(results, "b"));
-            assertEquals(SUCCEEDED, statusOf(results, "c"));
-            assertEquals(SKIPPED, statusOf(results, "d"));
-            assertEquals(SUCCEEDED, statusOf(results, "e"));
+            assertEquals(Map.of("a", SUCCEEDED, "b", FAILED, "c", SUCCEEDED, "d", SKIPPED, "e", SUCCEEDED),
+                    statuses(await(execution)));
         }
 
         @Test
@@ -169,8 +186,7 @@ class DagJobSchedulerTest {
 
             Map<String, JobResult> results = await(execution);
 
-            assertEquals(FAILED, statusOf(results, "checked"));
-            assertEquals(FAILED, statusOf(results, "error"));
+            assertEquals(Map.of("checked", FAILED, "error", FAILED), statuses(results));
             assertInstanceOf(AssertionError.class, results.get("error").error());
         }
 
@@ -189,7 +205,7 @@ class DagJobSchedulerTest {
 
             Map<String, JobResult> results = await(execution);
 
-            assertEquals(SUCCEEDED, statusOf(results, "a"));
+            assertEquals(Map.of("a", SUCCEEDED, "b", SUCCEEDED), statuses(results));
             assertNull(results.get("a").value());
             assertEquals("saw null", results.get("b").value());
         }
@@ -206,7 +222,7 @@ class DagJobSchedulerTest {
             Map<String, JobResult> results = await(execution);
 
             for (String id : List.of("transitive", "self", "unknown")) {
-                assertEquals(FAILED, statusOf(results, id), id);
+                assertEquals(FAILED, results.get(id).status(), id);
                 assertInstanceOf(IllegalArgumentException.class, results.get(id).error(), id);
             }
         }
@@ -236,14 +252,14 @@ class DagJobSchedulerTest {
 
         @Test
         void callerCannotCorruptTheCompletionFuture() throws Exception {
-            CountDownLatch release = new CountDownLatch(1);
-            Execution execution = scheduler(1).execute(List.of(job("a", ctx -> { await(release); return 1; })));
+            Hold a = new Hold();
+            Execution execution = scheduler(1).execute(List.of(job("a", a)));
 
             execution.completion().complete(Map.of());
             execution.completion().cancel(true);
-            release.countDown();
+            a.release();
 
-            assertEquals(1, await(execution).get("a").value());
+            assertEquals(Map.of("a", SUCCEEDED), statuses(await(execution)));
         }
 
         @Test
@@ -277,7 +293,7 @@ class DagJobSchedulerTest {
 
             Map<String, JobResult> results = await(scheduler(1).execute(chain));
 
-            assertEquals(FAILED, statusOf(results, "j0"));
+            assertEquals(FAILED, results.get("j0").status());
             assertEquals(99_999, results.values().stream().filter(r -> r.status() == SKIPPED).count());
         }
     }
@@ -288,23 +304,12 @@ class DagJobSchedulerTest {
     class Parallelism {
 
         @Test
-        void independentJobsRunInParallel() throws Exception {
-            // The barrier only trips if both jobs are running at the same time.
-            CyclicBarrier barrier = new CyclicBarrier(2);
-            TestJob.Body meet = ctx -> barrier.await(WAIT_SECONDS, TimeUnit.SECONDS);
-
-            Map<String, JobResult> results = await(scheduler(2).execute(List.of(job("a", meet), job("b", meet))));
-
-            assertEquals(SUCCEEDED, statusOf(results, "a"));
-            assertEquals(SUCCEEDED, statusOf(results, "b"));
-        }
-
-        @Test
-        void neverRunsMoreThanParallelismJobsAcrossExecutions() throws Exception {
+        void runsExactlyParallelismJobsAtOnceAcrossExecutions() throws Exception {
             int parallelism = 3;
             AtomicInteger running = new AtomicInteger();
             AtomicInteger maxRunning = new AtomicInteger();
-            // The first `parallelism` jobs to start wait for each other, so the limit is surely reached.
+            // The first `parallelism` jobs to start wait for each other. That only works if they
+            // really run at the same time, and it makes sure the limit is reached.
             CountDownLatch firstWave = new CountDownLatch(parallelism);
             TestJob.Body body = ctx -> {
                 maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
@@ -330,37 +335,21 @@ class DagJobSchedulerTest {
         }
 
         @Test
-        void readyJobWaitsAsPendingUntilAThreadIsFree() throws Exception {
-            CountDownLatch started = new CountDownLatch(1);
-            CountDownLatch release = new CountDownLatch(1);
-            Execution execution = scheduler(1).execute(List.of(
-                    job("blocker", ctx -> { started.countDown(); await(release); return null; }),
-                    job("waiting")));
-
-            await(started);
-            assertEquals(RUNNING, execution.status("blocker"));
-            assertEquals(PENDING, execution.status("waiting"));
-            release.countDown();
-
-            assertEquals(SUCCEEDED, statusOf(await(execution), "waiting"));
-        }
-
-        @Test
         void statusMovesThroughPendingRunningSucceeded() throws Exception {
-            CountDownLatch started = new CountDownLatch(1);
-            CountDownLatch release = new CountDownLatch(1);
-            CountDownLatch gate = new CountDownLatch(1);
-            Execution execution = scheduler(2).execute(List.of(
-                    job("gate", ctx -> { await(gate); return null; }),
-                    job("a", ctx -> { started.countDown(); await(release); return null; }, "gate")));
+            Hold first = new Hold();
+            Hold second = new Hold();
+            Execution execution = scheduler(1).execute(List.of(job("first", first), job("second", second)));
 
-            assertEquals(PENDING, execution.status("a"));
-            gate.countDown();
-            await(started);
-            assertEquals(RUNNING, execution.status("a"));
-            release.countDown();
-            await(execution);
-            assertEquals(SUCCEEDED, execution.status("a"));
+            first.awaitStarted();
+            assertEquals(RUNNING, execution.status("first"));
+            assertEquals(PENDING, execution.status("second"), "ready, but waits for a free thread");
+            first.release();
+            second.awaitStarted();
+            assertEquals(SUCCEEDED, execution.status("first"));
+            assertEquals(RUNNING, execution.status("second"));
+            second.release();
+
+            assertEquals(Map.of("first", SUCCEEDED, "second", SUCCEEDED), statuses(await(execution)));
         }
     }
 
@@ -371,9 +360,9 @@ class DagJobSchedulerTest {
 
         @Test
         void cancellingPendingJobSkipsItsDependents() throws Exception {
-            CountDownLatch release = new CountDownLatch(1);
+            Hold a = new Hold();
             Execution execution = scheduler(2).execute(List.of(
-                    job("a", ctx -> { await(release); return null; }),
+                    job("a", a),
                     job("b", "a"),
                     job("c", "b"),
                     job("other")));
@@ -381,29 +370,25 @@ class DagJobSchedulerTest {
             assertTrue(execution.cancel("b"));
             assertEquals(CANCELLED, execution.status("b"));
             assertEquals(SKIPPED, execution.status("c"));
-            release.countDown();
+            a.release();
 
-            Map<String, JobResult> results = await(execution);
-            assertEquals(SUCCEEDED, statusOf(results, "a"));
-            assertEquals(CANCELLED, statusOf(results, "b"));
-            assertEquals(SKIPPED, statusOf(results, "c"));
-            assertEquals(SUCCEEDED, statusOf(results, "other"));
+            assertEquals(Map.of("a", SUCCEEDED, "b", CANCELLED, "c", SKIPPED, "other", SUCCEEDED),
+                    statuses(await(execution)));
         }
 
         @Test
         void cancelledJobWaitingForAThreadNeverRuns() throws Exception {
-            CountDownLatch started = new CountDownLatch(1);
-            CountDownLatch release = new CountDownLatch(1);
+            Hold blocker = new Hold();
             AtomicBoolean ran = new AtomicBoolean();
             Execution execution = scheduler(1).execute(List.of(
-                    job("blocker", ctx -> { started.countDown(); await(release); return null; }),
+                    job("blocker", blocker),
                     job("queued", ctx -> { ran.set(true); return null; })));
 
-            await(started); // "queued" is now ready and sitting in the executor queue
+            blocker.awaitStarted(); // "queued" is now ready and sitting in the executor queue
             assertTrue(execution.cancel("queued"));
-            release.countDown();
+            blocker.release();
 
-            assertEquals(CANCELLED, statusOf(await(execution), "queued"));
+            assertEquals(Map.of("blocker", SUCCEEDED, "queued", CANCELLED), statuses(await(execution)));
             assertFalse(ran.get());
         }
 
@@ -425,18 +410,16 @@ class DagJobSchedulerTest {
             assertFalse(execution.cancel("loop"), "second cancel is a no-op");
 
             Map<String, JobResult> results = await(execution);
-            assertEquals(CANCELLED, statusOf(results, "loop"));
+            assertEquals(Map.of("loop", CANCELLED, "after", SKIPPED), statuses(results));
             assertNull(results.get("loop").value(), "value of a cancelled job is discarded");
-            assertEquals(SKIPPED, statusOf(results, "after"));
         }
 
         @Test
         void cancellingRunningJobInterruptsBlockingCalls() throws Exception {
-            CountDownLatch started = new CountDownLatch(1);
-            Execution execution = scheduler(1).execute(List.of(
-                    job("sleeper", ctx -> { started.countDown(); return blockUntilInterrupted(); })));
+            Hold sleeper = new Hold(); // never released: only the interrupt from cancel() ends it
+            Execution execution = scheduler(1).execute(List.of(job("sleeper", sleeper)));
 
-            await(started);
+            sleeper.awaitStarted();
             assertTrue(execution.cancel("sleeper"));
 
             JobResult result = await(execution).get("sleeper");
@@ -455,35 +438,33 @@ class DagJobSchedulerTest {
 
         @Test
         void cancelAllCancelsEverythingUnfinished() throws Exception {
-            CountDownLatch started = new CountDownLatch(1);
+            Hold running = new Hold(); // never released
             Execution execution = scheduler(2).execute(List.of(
                     job("done"),
-                    job("running", ctx -> { started.countDown(); return blockUntilInterrupted(); }, "done"),
+                    job("running", running, "done"),
                     job("child", "running"),
                     job("grandchild", "child")));
 
-            await(started);
+            running.awaitStarted();
             execution.cancelAll();
 
-            Map<String, JobResult> results = await(execution);
-            assertEquals(SUCCEEDED, statusOf(results, "done"));
-            assertEquals(CANCELLED, statusOf(results, "running"));
-            assertEquals(CANCELLED, statusOf(results, "child"), "cancelAll cancels directly, not via SKIPPED");
-            assertEquals(CANCELLED, statusOf(results, "grandchild"));
+            // cancelAll cancels every job directly; nothing becomes SKIPPED.
+            assertEquals(Map.of("done", SUCCEEDED, "running", CANCELLED, "child", CANCELLED, "grandchild", CANCELLED),
+                    statuses(await(execution)));
         }
 
         @Test
         void cancellingOneExecutionDoesNotAffectAnother() throws Exception {
-            CountDownLatch release = new CountDownLatch(1);
+            Hold a = new Hold();
             DagJobScheduler scheduler = scheduler(2);
-            Execution first = scheduler.execute(List.of(job("a", ctx -> { await(release); return null; })));
+            Execution first = scheduler.execute(List.of(job("a", a)));
             Execution second = scheduler.execute(List.of(job("a")));
 
             first.cancelAll();
-            release.countDown();
+            a.release();
 
-            assertEquals(CANCELLED, statusOf(await(first), "a"));
-            assertEquals(SUCCEEDED, statusOf(await(second), "a"));
+            assertEquals(Map.of("a", CANCELLED), statuses(await(first)));
+            assertEquals(Map.of("a", SUCCEEDED), statuses(await(second)));
         }
     }
 
@@ -495,20 +476,18 @@ class DagJobSchedulerTest {
         @Test
         void closeCancelsInFlightExecutionsAndRejectsNewOnes() throws Exception {
             DagJobScheduler scheduler = new DagJobScheduler(1);
-            CountDownLatch started = new CountDownLatch(1);
+            Hold sleeper = new Hold(); // never released
             Execution execution = scheduler.execute(List.of(
-                    job("sleeper", ctx -> { started.countDown(); return blockUntilInterrupted(); }),
+                    job("sleeper", sleeper),
                     job("after", "sleeper"),
                     job("queued")));
-            await(started);
+            sleeper.awaitStarted();
 
             scheduler.close();
 
             assertTrue(execution.completion().isDone(), "close() returns after running jobs have finished");
-            Map<String, JobResult> results = await(execution);
-            assertEquals(CANCELLED, statusOf(results, "sleeper"));
-            assertEquals(CANCELLED, statusOf(results, "after"));
-            assertEquals(CANCELLED, statusOf(results, "queued"));
+            assertEquals(Map.of("sleeper", CANCELLED, "after", CANCELLED, "queued", CANCELLED),
+                    statuses(await(execution)));
             assertThrows(IllegalStateException.class, () -> scheduler.execute(List.of(job("x"))));
         }
 
@@ -520,7 +499,7 @@ class DagJobSchedulerTest {
                 results = await(scheduler.execute(List.of(job("a"), job("b", "a"))));
                 scheduler.close();
             }
-            assertEquals(SUCCEEDED, statusOf(results, "b"));
+            assertEquals(Map.of("a", SUCCEEDED, "b", SUCCEEDED), statuses(results));
         }
 
         @Test
@@ -582,17 +561,17 @@ class DagJobSchedulerTest {
             assertEquals(FAILED, closer.status());
             assertInstanceOf(IllegalStateException.class, closer.error());
             // The rejected call changed nothing: the scheduler still accepts and runs graphs.
-            assertEquals(SUCCEEDED, statusOf(await(scheduler.execute(List.of(job("after")))), "after"));
+            assertEquals(Map.of("after", SUCCEEDED), statuses(await(scheduler.execute(List.of(job("after"))))));
         }
 
         @Test
         void closeFromACompletionCallbackOnAPoolThreadIsRejected() throws Exception {
             DagJobScheduler scheduler = scheduler(1);
-            CountDownLatch release = new CountDownLatch(1);
-            Execution execution = scheduler.execute(List.of(job("a", ctx -> { await(release); return null; })));
+            Hold a = new Hold();
+            Execution execution = scheduler.execute(List.of(job("a", a)));
             // Registered before the job ends, so the callback runs on the pool thread that ends it.
             CompletableFuture<Void> closing = execution.completion().thenRun(scheduler::close);
-            release.countDown();
+            a.release();
 
             ExecutionException e = assertThrows(ExecutionException.class,
                     () -> closing.get(WAIT_SECONDS, TimeUnit.SECONDS));

@@ -105,27 +105,37 @@ recursion, so a 100 000-job chain works (covered by tests).
 
 ## Testing
 
-`mvn test` runs 47 tests. None of them is random or depends on timing:
+`mvn test` runs 45 tests. None of them is random or depends on timing:
 - `GraphValidatorTest`: every validation rule, the cycle message, a 100k-job chain.
 - `DagJobSchedulerTest`: the spec example (success and failure), diamond graphs, passing results,
   `resultOf` rules, parallelism, status changes, every cancellation case, `cancelAll`,
   independent executions, `close()`, protection of the completion future.
-  - A `CyclicBarrier` proves that two jobs really run at the same time.
-  - A max-concurrency counter across 4 executions proves the limit is global.
+  - Most tests compare the status of *every* job in one `assertEquals(Map.of(...), statuses(results))`,
+    so a job the test forgot about cannot end in a wrong status unnoticed.
+  - `Hold` is the body of a job that reports it started and waits until the test releases it.
+    A `Hold` that is never released ends only through the interrupt from `cancel()`.
+  - A max-concurrency counter across 4 executions proves that exactly `parallelism` jobs run at
+    once: the first wave of jobs waits for each other, which only works if they really run in
+    parallel, and the limit is global.
 - `ScenarioTest`: 6 fixed scenarios (independent jobs, chains, layered diamonds, a merging tree,
-  fan-out/fan-in, many roots), each with several executions sharing one pool, fixed failures and
-  fixed `cancel()` calls. Each run must end with **exactly** the statuses that a small
-  single-threaded model of the rules predicts, and `cancel()` must return what the model says.
-  Along the way it checks that dependency order and the global limit hold, and that SKIPPED jobs
-  never ran. Every root job waits at a gate that opens only after all cancels, so the outcome
-  does not depend on how far the pool got. The model rejects the one kind of scenario whose
-  outcome would (cancelling a job below a root that was cancelled before).
+  fan-out/fan-in, many roots), each with several executions sharing one pool and fixed failing
+  jobs. Each run must end with **exactly** the statuses the rules predict, and while the jobs run
+  it checks that dependency order and the global limit hold, that `resultOf` returns the right
+  values, and that SKIPPED jobs never ran. The expected statuses follow from the graph and the
+  failing jobs alone, so the outcome cannot depend on timing. Cancellation is left out on purpose:
+  with cancels the outcome depends on how far the pool got, and each cancellation rule has its
+  own test in `DagJobSchedulerTest`.
 
-Ordering comes from latches, barriers and thread states, never from sleeps. Every wait still has a
-generous timeout, so a deadlock fails the test instead of hanging the build. The trade-off: random
-interleavings of `cancel()` with finishing jobs are no longer explored; each cancellation case is
-covered by a dedicated test instead. A mutation check (start a job after its *first* successful
-dependency instead of all of them) makes `ScenarioTest` fail.
+Ordering comes from latches and thread states, never from sleeps. Every test, and the `@AfterEach`
+that closes the schedulers, has a generous timeout, so a deadlock fails the build instead of
+hanging it. The trade-off: random interleavings of `cancel()` with finishing jobs are not
+explored; each cancellation case is covered by a dedicated test instead.
+
+Mutation checks (each breaks one rule in the main code; the tests must fail, not hang):
+- `cancel()` does not interrupt the running thread: the interrupt test, `cancelAll` and `close()` tests fail on their timeouts.
+- only the first `close()` waits for the pool: the "second concurrent close" test fails.
+- SKIPPED reaches only direct children: the failure tests and `ScenarioTest` fail on their timeouts.
+- a job starts after its *first* successful dependency: the example-graph test and `ScenarioTest` fail.
 
 ## Not done (would do with more time)
 
