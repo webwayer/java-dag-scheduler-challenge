@@ -1,5 +1,3 @@
-package com.example.scheduler.demo;
-
 import com.example.scheduler.DagJobScheduler;
 import com.example.scheduler.Execution;
 import com.example.scheduler.Job;
@@ -12,13 +10,13 @@ import java.util.Set;
 
 /**
  * One typical use of the scheduler: two independent jobs, then one job that combines them.
- * Run main() from the IDE, or:
+ * Run it from the project root, without compiling this file yourself:
  * <pre>
  *   mvn -q compile
- *   java -cp target/classes com.example.scheduler.demo.Demo
+ *   java -cp target/classes Demo.java
  * </pre>
  */
-public final class Demo {
+public class Demo {
 
     public static void main(String[] args) throws Exception {
         // 1. Describe the jobs: an id, the ids it depends on, and what it does.

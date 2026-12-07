@@ -16,11 +16,12 @@ try (JobScheduler scheduler = new DagJobScheduler(2)) {
 }
 ```
 
-A minimal runnable example (two independent jobs and one that merges their results) is in
-`Demo`. Run `Demo.main()` from the IDE, or:
+A minimal runnable example (two independent jobs and one that merges their results) is
+`Demo.java` in the project root. Java runs it straight from source; it only needs the compiled
+scheduler on the class path:
 
 ```bash
-mvn -q compile && java -cp target/classes com.example.scheduler.demo.Demo
+mvn -q compile && java -cp target/classes Demo.java
 ```
 
 Code lives in `src/main/java/com/example/scheduler`:
