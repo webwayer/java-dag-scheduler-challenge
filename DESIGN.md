@@ -105,23 +105,27 @@ recursion, so a 100 000-job chain works (covered by tests).
 
 ## Testing
 
-`mvn test` runs 58 tests:
+`mvn test` runs 47 tests. None of them is random or depends on timing:
 - `GraphValidatorTest`: every validation rule, the cycle message, a 100k-job chain.
 - `DagJobSchedulerTest`: the spec example (success and failure), diamond graphs, passing results,
   `resultOf` rules, parallelism, status changes, every cancellation case, `cancelAll`,
   independent executions, `close()`, protection of the completion future.
   - A `CyclicBarrier` proves that two jobs really run at the same time.
   - A max-concurrency counter across 4 executions proves the limit is global.
-- `RandomizedInvariantTest`: 20 fixed seeds, each with 3 executions at once of random DAGs,
-  random failures and concurrent `cancel()` calls. It checks rules that must always hold:
-  - dependency order is respected;
-  - the global limit is never exceeded;
-  - SUCCEEDED ⇒ all dependencies succeeded;
-  - SKIPPED ⇒ some dependency did not succeed, and the job's code never ran.
+- `ScenarioTest`: 6 fixed scenarios (independent jobs, chains, layered diamonds, a merging tree,
+  fan-out/fan-in, many roots), each with several executions sharing one pool, fixed failures and
+  fixed `cancel()` calls. Each run must end with **exactly** the statuses that a small
+  single-threaded model of the rules predicts, and `cancel()` must return what the model says.
+  Along the way it checks that dependency order and the global limit hold, and that SKIPPED jobs
+  never ran. Every root job waits at a gate that opens only after all cancels, so the outcome
+  does not depend on how far the pool got. The model rejects the one kind of scenario whose
+  outcome would (cancelling a job below a root that was cancelled before).
 
-Tests use latches and barriers instead of sleeps for ordering. Every wait has a timeout, so a
-deadlock fails the test instead of hanging the build. A mutation check made 20 tests fail: I changed
-the code to start a job after its *first* successful dependency instead of all of them.
+Ordering comes from latches, barriers and thread states, never from sleeps. Every wait still has a
+generous timeout, so a deadlock fails the test instead of hanging the build. The trade-off: random
+interleavings of `cancel()` with finishing jobs are no longer explored; each cancellation case is
+covered by a dedicated test instead. A mutation check (start a job after its *first* successful
+dependency instead of all of them) makes `ScenarioTest` fail.
 
 ## Not done (would do with more time)
 

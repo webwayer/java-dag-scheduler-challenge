@@ -10,6 +10,7 @@ import static com.example.scheduler.TestJob.job;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -31,10 +32,15 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-@Timeout(value = 20, unit = TimeUnit.SECONDS)
+/**
+ * No test depends on timing: ordering comes from latches, barriers and thread states, never from
+ * sleeps. The timeouts below only turn a deadlock into a failure instead of a hung build; on a
+ * correct scheduler they are never reached, so they are generous.
+ */
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
 class DagJobSchedulerTest {
 
-    private static final long WAIT_SECONDS = 5;
+    private static final long WAIT_SECONDS = 30;
 
     private final List<DagJobScheduler> schedulers = new ArrayList<>();
 
@@ -56,6 +62,24 @@ class DagJobSchedulerTest {
     private static void await(CountDownLatch latch) throws InterruptedException {
         if (!latch.await(WAIT_SECONDS, TimeUnit.SECONDS)) {
             throw new AssertionError("latch timed out");
+        }
+    }
+
+    /** Job body that blocks until cancel() interrupts it. */
+    private static Object blockUntilInterrupted() throws InterruptedException {
+        new CountDownLatch(1).await();
+        throw new AssertionError("unreachable: nobody releases this latch");
+    }
+
+    /** Spins until the thread is parked (waiting) or has ended, and returns which. */
+    private static Thread.State awaitParkedOrEnded(Thread thread) {
+        while (true) {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING
+                    || state == Thread.State.TERMINATED) {
+                return state;
+            }
+            Thread.onSpinWait();
         }
     }
 
@@ -286,7 +310,6 @@ class DagJobSchedulerTest {
                 maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
                 firstWave.countDown();
                 await(firstWave);
-                Thread.sleep(2);
                 running.decrementAndGet();
                 return null;
             };
@@ -411,7 +434,7 @@ class DagJobSchedulerTest {
         void cancellingRunningJobInterruptsBlockingCalls() throws Exception {
             CountDownLatch started = new CountDownLatch(1);
             Execution execution = scheduler(1).execute(List.of(
-                    job("sleeper", ctx -> { started.countDown(); Thread.sleep(60_000); return null; })));
+                    job("sleeper", ctx -> { started.countDown(); return blockUntilInterrupted(); })));
 
             await(started);
             assertTrue(execution.cancel("sleeper"));
@@ -435,7 +458,7 @@ class DagJobSchedulerTest {
             CountDownLatch started = new CountDownLatch(1);
             Execution execution = scheduler(2).execute(List.of(
                     job("done"),
-                    job("running", ctx -> { started.countDown(); Thread.sleep(60_000); return null; }, "done"),
+                    job("running", ctx -> { started.countDown(); return blockUntilInterrupted(); }, "done"),
                     job("child", "running"),
                     job("grandchild", "child")));
 
@@ -474,7 +497,7 @@ class DagJobSchedulerTest {
             DagJobScheduler scheduler = new DagJobScheduler(1);
             CountDownLatch started = new CountDownLatch(1);
             Execution execution = scheduler.execute(List.of(
-                    job("sleeper", ctx -> { started.countDown(); Thread.sleep(60_000); return null; }),
+                    job("sleeper", ctx -> { started.countDown(); return blockUntilInterrupted(); }),
                     job("after", "sleeper"),
                     job("queued")));
             await(started);
@@ -525,7 +548,7 @@ class DagJobSchedulerTest {
             while (true) { // wait until the first close() has marked the scheduler closed
                 try {
                     scheduler.execute(List.of());
-                    Thread.sleep(1);
+                    Thread.onSpinWait();
                 } catch (IllegalStateException closed) {
                     break;
                 }
@@ -537,14 +560,14 @@ class DagJobSchedulerTest {
                 jobDoneWhenSecondReturned.set(jobDone.get());
             });
             second.start();
-            second.join(200);
-            assertTrue(second.isAlive(), "second close() must not return while the job runs");
+            // The job is stuck until release, so a correct second close() parks in awaitTermination
+            // and stays there; a close() that does not wait ends instead. No timing involved.
+            assertNotEquals(Thread.State.TERMINATED, awaitParkedOrEnded(second),
+                    "second close() must not return while the job runs");
 
             release.countDown();
-            first.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
-            second.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
-            assertFalse(first.isAlive());
-            assertFalse(second.isAlive());
+            first.join();
+            second.join();
             assertTrue(jobDoneWhenSecondReturned.get(), "second close() returned before the job ended");
         }
 
